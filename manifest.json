@@ -1,0 +1,10 @@
+{
+  "id": "workbuddy-chat",
+  "name": "WorkBuddy Chat",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "在 Obsidian 对话框中与本机 WorkBuddy CLI 对话",
+  "author": "小Z",
+  "authorUrl": "",
+  "isDesktopOnly": true
+}
