@@ -3,6 +3,14 @@
   flex-direction: column;
   height: 100%;
 }
+
+/* Obsidian 全局 user-select: none，自定义视图需显式允许选中复制 */
+.workbuddy-chat-view,
+.workbuddy-chat-view * {
+  -webkit-user-select: text;
+  user-select: text;
+}
+.wb-bubble { cursor: text; }
 .wb-chat-modal {
   height: 100%;
   display: flex;
