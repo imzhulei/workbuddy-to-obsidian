@@ -1,14 +1,15 @@
 # WorkBuddy Chat — Obsidian 插件
 
-在 Obsidian 右侧边栏嵌入一个对话框，直接与本机 WorkBuddy CLI 或本机 magpie 网关对话。
+在 Obsidian 右侧边栏嵌入一个对话框，直接与本机 WorkBuddy CLI、本机 magpie 网关或任意 OpenAI 兼容接口对话。
 
 ## 功能特性
 
 - **右侧边栏嵌入**：对话框作为 ItemView 常驻右侧栏，启动 Obsidian 后自动展开，非弹窗。
-- **双后端**：
+- **三种后端**：
   - `workbuddy`：spawn 本机 WorkBuddy CLI（codebuddy），流式 NDJSON 输出，支持工具调用展示。
-  - `magpie`：直连本机 magpie OpenAI 兼容网关（默认 `http://127.0.0.1:3425`），SSE 流式，模型数量可达数百个。
-- **模型选择**：设置页一键刷新模型列表；magpie 模式按 provider 前缀分组；workbuddy 模式仅列出 `custom-local:*` 本地模型（见下文限制说明）。
+  - `magpie`：直连本机 magpie 网关（默认 `http://127.0.0.1:3425`），SSE 流式，模型数量可达数百个。
+  - `openai`：任意标准 OpenAI 兼容接口（one-api / vLLM / LM Studio / DeepSeek / 各类中转 API），SSE 流式。
+- **模型选择**：三种后端均支持从各自来源获取模型列表并一键刷新——workbuddy 从 CLI `--help` 解析，magpie / openai 从接口 `/v1/models` 获取（按前缀分组）；workbuddy 模式仅列出 `custom-local:*` 本地模型（见下文限制说明）。
 - **Enter 即发送**，Shift+Enter 换行。
 - **实时状态条**：显示当前阶段（连接中 / 思考中 / 回复中 / 调用工具）、已耗时、已输出字数；工具调用折叠列表。
 - **携带当前笔记**：可选把当前活动笔记内容作为上下文随消息发送。
@@ -25,9 +26,11 @@
 
 | 配置项 | 说明 |
 | --- | --- |
-| 后端 | `workbuddy`（本机 CLI）或 `magpie`（本机 HTTP 网关） |
+| 后端 | `workbuddy`（本机 CLI）/ `magpie`（本机 magpie 网关）/ `openai`（标准 OpenAI 兼容接口） |
 | magpie 地址 / Key | 默认 `http://127.0.0.1:3425`，Key 任意非空即可（magpie 本地网关不校验） |
-| CLI 路径 | 留空则自动扫描所有盘符下 `Program Files\WorkBuddy\resources\app.asar.unpacked\cli\bin\codebuddy` |
+| OpenAI 接口地址 | Base URL，如 `http://127.0.0.1:8000/v1` 或 `https://api.deepseek.com`；可省略协议与 `/v1` 后缀，自动补全 |
+| OpenAI API Key | 鉴权 Key（`sk-...`）；LM Studio / 部分 vLLM 默认配置可留空 |
+| CLI 路径 | 留空则自动扫描各盘符 `Program Files\WorkBuddy\`（含 `versions\<ver>\` 版本化布局，兼容 5.13+）下的 `...\cli\bin\codebuddy` |
 | Node 路径 | 留空则自动查找 `~/.workbuddy/binaries/node/versions/*/node.exe`，再退回系统 PATH |
 | 权限模式 | `default` / `acceptEdits` / `bypassPermissions`（对应 CLI 的 `--permission-mode`） |
 | 携带笔记 | 发送时附带当前笔记正文 |

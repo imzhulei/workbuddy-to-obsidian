@@ -9,9 +9,11 @@ const http = require('http');
 const https = require('https');
 
 const DEFAULTS = {
-  backend: 'workbuddy', // workbuddy | magpie
+  backend: 'workbuddy', // workbuddy | magpie | openai
   magpieUrl: 'http://127.0.0.1:3425', // magpie 网关地址
   magpieKey: 'magpie', // 网关不校验 key，占位即可
+  openaiUrl: '', // 标准 OpenAI 兼容接口 Base URL（one-api/vLLM/LM Studio/DeepSeek 等）
+  openaiKey: '', // 接口 API Key
   cliPath: '',
   nodePath: '',
   permissionMode: 'acceptEdits', // default | acceptEdits | bypassPermissions
@@ -185,26 +187,41 @@ function request(url, opts) {
 class Client {
   constructor(plugin) { this.plugin = plugin; }
   isMagpie() { return this.plugin.settings.backend === 'magpie'; }
-  magpieBase() { return (this.plugin.settings.magpieUrl || 'http://127.0.0.1:3425').replace(/\/+$/, ''); }
+  isOpenai() { return this.plugin.settings.backend === 'openai'; }
+  isHttp() { return this.isMagpie() || this.isOpenai(); }
+  // 按后端取各自配置：magpie 用本地网关默认值，openai 用标准接口配置
+  apiConf() {
+    const s = this.plugin.settings;
+    if (this.isMagpie()) return { url: s.magpieUrl || 'http://127.0.0.1:3425', key: s.magpieKey || 'magpie', name: 'magpie 网关' };
+    return { url: s.openaiUrl || '', key: s.openaiKey || '', name: 'OpenAI 兼容接口' };
+  }
+  // Base URL 归一化：可填 host:port / http://host:port / 含 /v1 的完整路径，统一去尾斜杠；缺协议自动补 http://
+  apiBase() {
+    let u = (this.apiConf().url || '').trim().replace(/\/+$/, '');
+    if (!u) return null;
+    if (!/^https?:\/\//i.test(u)) u = 'http://' + u;
+    return u;
+  }
+  apiPath(p) { const b = this.apiBase(); if (!b) return null; return /\/v\d+$/i.test(b) ? b + p : b + '/v1' + p; }
+  authHeaders() { return { 'Authorization': 'Bearer ' + (this.apiConf().key || 'placeholder') }; }
+  async checkVersionHttp() {
+    const url = this.apiPath('/models');
+    if (!url) return { ok: false, error: this.apiConf().name + '地址未配置' };
+    try {
+      const res = await request(url, { headers: this.authHeaders(), timeout: 10000 });
+      if (res.status !== 200) return { ok: false, error: '接口返回 HTTP ' + res.status + ': ' + res.body.slice(0, 200) };
+      const d = JSON.parse(res.body);
+      return { ok: true, version: this.apiConf().name + ' (' + (d.data || []).length + ' 个模型)', cli: url, node: 'HTTP', runtime: 'OpenAI API' };
+    } catch (e) { return { ok: false, error: '连不上 ' + url + ': ' + e.message }; }
+  }
   resolve() {
     const s = this.plugin.settings;
     const cli = findCli(s.cliPath);
     const node = findNode(s.nodePath, cli.path);
     return { cli, node };
   }
-  async checkVersionMagpie() {
-    try {
-      const res = await request(this.magpieBase() + '/v1/models', {
-        headers: { 'Authorization': 'Bearer ' + (this.plugin.settings.magpieKey || 'magpie') },
-        timeout: 10000,
-      });
-      if (res.status !== 200) return { ok: false, error: '网关返回 HTTP ' + res.status + ': ' + res.body.slice(0, 200) };
-      const d = JSON.parse(res.body);
-      return { ok: true, version: 'magpie 网关 (' + (d.data || []).length + ' 个模型)', cli: this.magpieBase(), node: 'HTTP', runtime: 'magpie' };
-    } catch (e) { return { ok: false, error: '连不上 magpie 网关 ' + this.magpieBase() + ': ' + e.message }; }
-  }
   checkVersion() {
-    if (this.isMagpie()) return this.checkVersionMagpie();
+    if (this.isHttp()) return this.checkVersionHttp();
     const r = this.resolve();
     if (!r.cli.path) return Promise.resolve({ ok: false, error: 'CLI 未找到', resolution: r });
     const cmd = r.node.path || r.cli.path;
@@ -218,12 +235,11 @@ class Client {
       });
     });
   }
-  async listModelsMagpie() {
+  async listModelsHttp() {
+    const url = this.apiPath('/models');
+    if (!url) return [];
     try {
-      const res = await request(this.magpieBase() + '/v1/models', {
-        headers: { 'Authorization': 'Bearer ' + (this.plugin.settings.magpieKey || 'magpie') },
-        timeout: 10000,
-      });
+      const res = await request(url, { headers: this.authHeaders(), timeout: 10000 });
       if (res.status !== 200) return [];
       const d = JSON.parse(res.body);
       return (d.data || []).map(m => m.id).filter(Boolean);
@@ -231,7 +247,7 @@ class Client {
   }
   // 从 CLI --help 里解析"Currently supported: (...)"——这是账号实际可用的模型列表
   listModels() {
-    if (this.isMagpie()) return this.listModelsMagpie();
+    if (this.isHttp()) return this.listModelsHttp();
     const r = this.resolve();
     if (!r.cli.path || !r.node.path) return Promise.resolve([]);
     return new Promise(resolve => {
@@ -254,69 +270,92 @@ class Client {
       });
     });
   }
-  // magpie 网关：OpenAI 兼容 /v1/chat/completions，SSE 流式
-  sendMagpie(sessionId, prompt, cwd, handlers) {
-    const s = this.plugin.settings;
-    const body = JSON.stringify({
-      model: s.model || 'auto/gpt-6-luna',
-      messages: [{ role: 'user', content: prompt }],
-      stream: true,
-    });
-    let aborted = false;
-    let gotText = false;
-    const mod = this.magpieBase().startsWith('https:') ? https : http;
-    let req;
-    try {
-      req = mod.request(this.magpieBase() + '/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ' + (s.magpieKey || 'magpie'),
-          'Content-Length': Buffer.byteLength(body),
-        },
-        timeout: (s.idleTimeoutSec || 300) * 1000,
-      }, res => {
-        res.setEncoding('utf8');
-        let buffer = '';
-        res.on('data', chunk => {
-          if (aborted) return;
-          buffer += chunk;
-          let i;
-          while ((i = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, i).trim();
-            buffer = buffer.slice(i + 1);
-            if (!line || !line.startsWith('data:')) continue;
-            const data = line.slice(5).trim();
-            if (data === '[DONE]') { handlers.onDone({}); return; }
-            let ev;
-            try { ev = JSON.parse(data); } catch (_) { continue; }
-            const delta = ev.choices && ev.choices[0] && ev.choices[0].delta;
-            if (!delta) continue;
-            if (delta.content) { gotText = true; handlers.onText(delta.content); }
-            // reasoning_content 作为 thinking
-            if (delta.reasoning_content && handlers.onThinking) handlers.onThinking(delta.reasoning_content);
-            // 工具调用活动
-            if (delta.tool_calls && handlers.onTool) {
-              for (const tc of delta.tool_calls) {
-                if (tc.function && tc.function.name) handlers.onTool(tc.function.name);
+  // OpenAI 兼容后端（magpie / openai）：/v1/chat/completions，SSE 流式
+  sendHttp(sessionId, prompt, cwd, handlers) {
+    const conf = this.apiConf();
+    const abortedFlag = { aborted: false };
+    let curReq = null;
+    const base = this.apiBase();
+    const finishEarly = msg => { handlers.onError(msg); handlers.onClose(0); };
+    (async () => {
+      if (abortedFlag.aborted) return;
+      if (!base) return finishEarly(conf.name + '地址未配置');
+      let model = this.plugin.settings.model;
+      if (!model) {
+        // 未选模型时：magpie 用网关聚合路由默认值；标准接口取列表第一个
+        if (this.isMagpie()) model = 'auto/gpt-6-luna';
+        else {
+          const ids = await this.listModelsHttp();
+          if (!ids.length) return finishEarly('接口未返回模型列表，请检查地址与 Key');
+          model = ids[0];
+        }
+      }
+      const body = JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: prompt }],
+        stream: true,
+      });
+      let gotText = false;
+      const s = this.plugin.settings;
+      const mod = base.startsWith('https:') ? https : http;
+      let req;
+      try {
+        req = mod.request(this.apiPath('/chat/completions'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + (conf.key || 'placeholder'),
+            'Content-Length': Buffer.byteLength(body),
+          },
+          timeout: (s.idleTimeoutSec || 300) * 1000,
+        }, res => {
+          res.setEncoding('utf8');
+          let buffer = '';
+          res.on('data', chunk => {
+            if (abortedFlag.aborted) return;
+            buffer += chunk;
+            let i;
+            while ((i = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, i).trim();
+              buffer = buffer.slice(i + 1);
+              if (!line || !line.startsWith('data:')) continue;
+              const data = line.slice(5).trim();
+              if (data === '[DONE]') { handlers.onDone({}); return; }
+              let ev;
+              try { ev = JSON.parse(data); } catch (_) { continue; }
+              // 部分网关在 200 流里返回 error 对象
+              if (ev.error && handlers.onError) { handlers.onError(typeof ev.error === 'string' ? ev.error : (ev.error.message || JSON.stringify(ev.error))); continue; }
+              const delta = ev.choices && ev.choices[0] && ev.choices[0].delta;
+              if (!delta) continue;
+              if (delta.content) { gotText = true; handlers.onText(delta.content); }
+              // reasoning_content / reasoning 作为 thinking（各家字段不一）
+              const rc = delta.reasoning_content || delta.reasoning;
+              if (rc && handlers.onThinking) handlers.onThinking(rc);
+              // 工具调用活动
+              if (delta.tool_calls && handlers.onTool) {
+                for (const tc of delta.tool_calls) {
+                  if (tc.function && tc.function.name) handlers.onTool(tc.function.name);
+                }
               }
             }
-          }
+          });
+          res.on('end', () => {
+            if (!gotText) handlers.onError('接口未返回内容（HTTP ' + res.statusCode + '）');
+            handlers.onClose(res.statusCode);
+          });
         });
-        res.on('end', () => {
-          if (!gotText) handlers.onError('网关未返回内容（HTTP ' + res.statusCode + '）');
-          handlers.onClose(res.statusCode);
-        });
-      });
-    } catch (e) { handlers.onError('请求失败: ' + e.message); return { abort() {} }; }
-    req.on('error', e => { if (!aborted) handlers.onError('网关错误: ' + e.message); });
-    req.on('timeout', () => { req.destroy(new Error('网关超时')); });
-    req.write(body);
-    req.end();
-    return { abort() { aborted = true; try { req.destroy(); } catch (_) {} } };
+      } catch (e) { return finishEarly('请求失败: ' + e.message); }
+      if (abortedFlag.aborted) { try { req.destroy(); } catch (_) {} return; }
+      curReq = req;
+      req.on('error', e => { if (!abortedFlag.aborted) { handlers.onError('接口错误: ' + e.message); handlers.onClose(0); } });
+      req.on('timeout', () => { req.destroy(new Error('接口超时')); });
+      req.write(body);
+      req.end();
+    })();
+    return { abort() { abortedFlag.aborted = true; if (curReq) { try { curReq.destroy(); } catch (_) {} } } };
   }
   send(sessionId, prompt, cwd, handlers) {
-    if (this.isMagpie()) return this.sendMagpie(sessionId, prompt, cwd, handlers);
+    if (this.isHttp()) return this.sendHttp(sessionId, prompt, cwd, handlers);
     const r = this.resolve();
     if (!r.cli.path) { handlers.onError('CLI 未找到，请检查 WorkBuddy 安装或手动设置 CLI 路径'); return { abort() {} }; }
     if (!r.node.path) { handlers.onError('Node 运行时未找到'); return { abort() {} }; }
@@ -375,12 +414,13 @@ class Client {
 }
 
 // 填充模型下拉框
-function fillModelSelect(select, models, current, isMagpie) {
+function fillModelSelect(select, models, current, backend) {
+  const isHttp = backend === 'magpie' || backend === 'openai';
   if (!select) return;
   select.empty();
-  select.createEl('option', { value: '', text: isMagpie ? '默认 (auto/gpt-6-luna)' : '默认模型' });
-  if (isMagpie) {
-    // magpie 模型按 provider 前缀分组
+  select.createEl('option', { value: '', text: backend === 'magpie' ? '默认 (auto/gpt-6-luna)' : backend === 'openai' ? '默认 (列表第一个)' : '默认模型' });
+  if (isHttp) {
+    // OpenAI 兼容后端模型按 provider 前缀（含 /）分组
     const groups = {};
     const order = [];
     for (const id of models) {
@@ -431,19 +471,28 @@ class SettingTab extends obsidian.PluginSettingTab {
         }
       }));
     this.resultEl = containerEl.createDiv('wb-check-result');
-    new obsidian.Setting(containerEl).setName('后端').setDesc('WorkBuddy CLI = 调本机 workbuddy 自带命令行；magpie 网关 = 走本机 magpie 的 OpenAI 兼容接口（可用内置/第三方模型，无需桌面端会话）')
-      .addDropdown(d => d.addOption('workbuddy', 'WorkBuddy CLI').addOption('magpie', 'magpie 网关')
+    new obsidian.Setting(containerEl).setName('后端').setDesc('WorkBuddy CLI = 调本机 workbuddy 自带命令行；magpie 网关 = 本机 magpie；OpenAI 接口 = 任意标准 OpenAI 兼容服务（one-api/vLLM/LM Studio/DeepSeek 等），后两者均支持 HTTP 获取模型')
+      .addDropdown(d => d.addOption('workbuddy', 'WorkBuddy CLI').addOption('magpie', 'magpie 网关').addOption('openai', 'OpenAI 兼容接口')
         .setValue(this.plugin.settings.backend || 'workbuddy')
         .onChange(async v => { this.plugin.settings.backend = v; await this.plugin.saveSettings(); this.display(); }));
-    new obsidian.Setting(containerEl).setName('magpie 网关地址').setDesc('magpie 本地 API 地址，默认 http://127.0.0.1:3425')
-      .addText(t => t.setPlaceholder('http://127.0.0.1:3425').setValue(this.plugin.settings.magpieUrl || '').onChange(async v => { this.plugin.settings.magpieUrl = v.trim(); await this.plugin.saveSettings(); }));
+    if (this.plugin.settings.backend === 'magpie') {
+      new obsidian.Setting(containerEl).setName('magpie 网关地址').setDesc('magpie 本地 API 地址，默认 http://127.0.0.1:3425')
+        .addText(t => t.setPlaceholder('http://127.0.0.1:3425').setValue(this.plugin.settings.magpieUrl || '').onChange(async v => { this.plugin.settings.magpieUrl = v.trim(); await this.plugin.saveSettings(); }));
+    }
+    if (this.plugin.settings.backend === 'openai') {
+      new obsidian.Setting(containerEl).setName('接口地址 (Base URL)').setDesc('OpenAI 兼容服务地址，如 http://127.0.0.1:8000/v1 或 https://api.deepseek.com；可省略协议与 /v1 后缀')
+        .addText(t => t.setPlaceholder('http://127.0.0.1:8000/v1').setValue(this.plugin.settings.openaiUrl || '').onChange(async v => { this.plugin.settings.openaiUrl = v.trim(); await this.plugin.saveSettings(); }));
+      new obsidian.Setting(containerEl).setName('API Key').setDesc('接口鉴权 Key（sk-...），部分本地服务（LM Studio/vLLM 默认）可留空')
+        .addText(t => t.setPlaceholder('sk-...').setValue(this.plugin.settings.openaiKey || '').onChange(async v => { this.plugin.settings.openaiKey = v.trim(); await this.plugin.saveSettings(); }));
+    }
     new obsidian.Setting(containerEl).setName('CLI 路径').setDesc('留空自动探测；手动填写需指向 ...\\cli\\bin\\codebuddy 文件（不是目录）')
       .addText(t => t.setPlaceholder('(自动探测)').setValue(this.plugin.settings.cliPath).onChange(async v => { this.plugin.settings.cliPath = v.trim(); await this.plugin.saveSettings(); }));
     new obsidian.Setting(containerEl).setName('Node 运行时').setDesc('留空自动探测；可填 node.exe 或 WorkBuddy.exe')
       .addText(t => t.setPlaceholder('(自动探测)').setValue(this.plugin.settings.nodePath).onChange(async v => { this.plugin.settings.nodePath = v.trim(); await this.plugin.saveSettings(); }));
-    const isMagpie = this.plugin.client.isMagpie();
+    const backend = this.plugin.settings.backend || 'workbuddy';
+    const httpBackend = backend === 'magpie' || backend === 'openai';
     const modelSetting = new obsidian.Setting(containerEl).setName('模型')
-      .setDesc(isMagpie ? '从 magpie 网关读取全部模型（按 provider 分组）；留空=auto/gpt-6-luna'
+      .setDesc(httpBackend ? '从接口 /v1/models 读取全部模型（按前缀分组）；留空=默认'
                         : '从 WorkBuddy CLI 读取可用模型；留空=默认。内置模型需桌面端会话，独立调用会报认证错，故不列出');
     let modelSelect = null;
     modelSetting.addDropdown(d => {
@@ -454,13 +503,13 @@ class SettingTab extends obsidian.PluginSettingTab {
     }).addButton(b => b.setButtonText('刷新模型列表').onClick(async () => {
       b.setDisabled(true);
       const models = await this.plugin.client.listModels();
-      fillModelSelect(modelSelect && modelSelect.selectEl, models, this.plugin.settings.model, this.plugin.client.isMagpie());
+      fillModelSelect(modelSelect && modelSelect.selectEl, models, this.plugin.settings.model, this.plugin.settings.backend);
       b.setDisabled(false);
       new obsidian.Notice('已加载 ' + models.length + ' 个模型');
     }));
     // 首次进设置页时异步加载模型
     this.plugin.client.listModels().then(models => {
-      fillModelSelect(modelSelect && modelSelect.selectEl, models, this.plugin.settings.model, this.plugin.client.isMagpie());
+      fillModelSelect(modelSelect && modelSelect.selectEl, models, this.plugin.settings.model, this.plugin.settings.backend);
     });
     new obsidian.Setting(containerEl).setName('权限模式').setDesc('只读=不写文件；允许编辑=可改笔记但不能执行命令；完全访问=含 shell')
       .addDropdown(d => d.addOption('default', '只读').addOption('acceptEdits', '允许编辑').addOption('bypassPermissions', '完全访问')
@@ -522,10 +571,10 @@ class ChatView extends obsidian.ItemView {
     const sel = this.modelSelect;
     const models = await this.plugin.client.listModels();
     if (!sel || !sel.isConnected || !models.length) return;
-    fillModelSelect(sel, models, this.plugin.settings.model, this.plugin.client.isMagpie());
+    fillModelSelect(sel, models, this.plugin.settings.model, this.plugin.settings.backend);
   }
   modeLabel() {
-    const backend = this.plugin.client.isMagpie() ? 'magpie' : 'WorkBuddy';
+    const backend = { workbuddy: 'WorkBuddy', magpie: 'magpie', openai: 'OpenAI' }[this.plugin.settings.backend] || 'WorkBuddy';
     const perm = { default: '只读', acceptEdits: '可编辑', bypassPermissions: '完全访问' }[this.plugin.settings.permissionMode] || '可编辑';
     return backend + ' · ' + perm;
   }
