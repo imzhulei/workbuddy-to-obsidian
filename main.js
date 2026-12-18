@@ -26,26 +26,46 @@ function uniq(arr) { return Array.from(new Set(arr.filter(Boolean))); }
 
 function joinPath(parts) { return path.join.apply(path, parts); }
 
+// 安装根目录展开为 CLI 候选路径：兼容旧版扁平布局与 5.13+ 的 versions/<ver>/ 版本化布局
+function cliCandidates(root, suffix) {
+  const out = [joinPath([root].concat(suffix))];
+  const vroot = joinPath([root, 'versions']);
+  let vers = [];
+  try {
+    vers = fs.readdirSync(vroot).filter(d => versionOf(d)).sort((a, b) => {
+      const x = versionOf(a), y = versionOf(b);
+      for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return y[i] - x[i];
+      return 0;
+    });
+  } catch (_) {}
+  for (const v of vers) out.push(joinPath([vroot, v].concat(suffix)));
+  return out;
+}
+
 function findCli(override) {
   const suffix = ['resources', 'app.asar.unpacked', 'cli', 'bin', 'codebuddy'];
-  const c = [];
-  if (override) c.push(override);
+  const roots = [];
+  if (override) roots.push(override);
   // Windows: 扫描所有盘符的常见安装位置（本机在 D 盘，官方插件只找 C 盘所以失败）
   const local = process.env.LOCALAPPDATA || joinPath([os.homedir(), 'AppData', 'Local']);
-  c.push(joinPath([local, 'Programs', 'WorkBuddy'].concat(suffix)));
-  c.push(joinPath([local, 'WorkBuddy'].concat(suffix)));
+  roots.push(joinPath([local, 'Programs', 'WorkBuddy']));
+  roots.push(joinPath([local, 'WorkBuddy']));
   const pf = process.env.ProgramFiles || 'C:\\Program Files';
-  c.push(joinPath([pf, 'WorkBuddy'].concat(suffix)));
+  roots.push(joinPath([pf, 'WorkBuddy']));
   if (process.platform === 'win32') {
     for (let d = 67; d <= 90; d++) {
       const drive = String.fromCharCode(d) + ':';
       if (!fs.existsSync(drive + '\\')) continue;
-      c.push(joinPath([drive, 'Program Files', 'WorkBuddy'].concat(suffix)));
-      c.push(joinPath([drive, 'Program Files (x86)', 'WorkBuddy'].concat(suffix)));
+      roots.push(joinPath([drive, 'Program Files', 'WorkBuddy']));
+      roots.push(joinPath([drive, 'Program Files (x86)', 'WorkBuddy']));
     }
   }
-  c.push(joinPath(['/opt', 'WorkBuddy'].concat(suffix)));
-  c.push(joinPath(['/usr', 'lib', 'workbuddy'].concat(suffix)));
+  roots.push(joinPath(['/opt', 'WorkBuddy']));
+  roots.push(joinPath(['/usr', 'lib', 'workbuddy']));
+  const c = [];
+  for (const r of uniq(roots)) {
+    if (override) c.push(r); else c.push(...cliCandidates(r, suffix));
+  }
   const tried = uniq(c);
   for (const p of tried) { try { if (fs.statSync(p).isFile()) return { path: p, tried }; } catch (_) {} }
   return { path: null, tried };
@@ -81,8 +101,12 @@ function findNode(override, cliPath) {
     const m = cliPath.replace(/[\\/]+/g, '/');
     const idx = m.indexOf('/resources/app.asar.unpacked/cli/bin/codebuddy');
     if (idx >= 0) {
+      const exe = process.platform === 'win32' ? 'WorkBuddy.exe' : 'WorkBuddy';
       const root = m.slice(0, idx);
-      c.push({ path: joinPath([root, process.platform === 'win32' ? 'WorkBuddy.exe' : 'WorkBuddy']), electron: true });
+      c.push({ path: joinPath([root, exe]), electron: true });
+      // 5.13+ 版本化布局：根在 versions/<ver>/，exe 在其上一级安装目录
+      const up = root.split('/').slice(0, -2).join('/');
+      if (up) c.push({ path: joinPath([up, exe]), electron: true });
     }
   }
   const seen = new Set(); const candidates = [];
